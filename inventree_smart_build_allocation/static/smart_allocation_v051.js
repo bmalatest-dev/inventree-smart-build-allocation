@@ -12,7 +12,7 @@ function isMainAllocationRow(row) {
 function detailRowsAfter(row) {
   const rows = [];
   let next = row.nextElementSibling;
-  while (next && !isMainAllocationRow(next)) {
+  while (next && !isMainAllocationRow(next) && next.dataset.manualEditor !== "1") {
     rows.push(next);
     next = next.nextElementSibling;
   }

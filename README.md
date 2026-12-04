@@ -2,6 +2,12 @@
 
 Testing build for InvenTree 1.6.x.
 
+## Batch manual allocation
+
+Open **Manual Allocation** on each line you want to change, enter the stock quantities, and click **Stage Manual Allocation**. You can edit or undo a staged decision while reviewing the other lines.
+
+Click **Apply Staged Changes** to recalculate the preview once. The allocator selects the manual plans that match your decisions. Review any unresolved lines, approve the selected warnings, and click **Commit Selected Allocations** followed by **Confirm Commit** to write the selected lines together.
+
 ## Implemented
 - Shared Allocation Group selection
 - Ordered / sequential BO sequence
