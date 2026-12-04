@@ -11,10 +11,14 @@ function SmartAllocationPanel(props) {
   const [data, setData] = React.useState(null);
   const [order, setOrder] = React.useState([]);
   const [preview, setPreview] = React.useState(null);
+  const [previewRevision, setPreviewRevision] = React.useState(0);
   const [msg, setMsg] = React.useState("");
   const [busy, setBusy] = React.useState(false);
   const [search, setSearch] = React.useState("");
   const [overrides, setOverrides] = React.useState({});
+  const [staged, setStaged] = React.useState({});
+  const stagedKeys = Object.keys(staged);
+  const hasStaged = stagedKeys.length > 0;
   const [editing, setEditing] = React.useState(null);
   const [selected, setSelected] = React.useState({});
   const [approved, setApproved] = React.useState({});
@@ -95,6 +99,10 @@ function SmartAllocationPanel(props) {
   };
 
   const analyze = () => {
+    if (hasStaged) {
+      refreshStaged(true);
+      return;
+    }
     setBusy(true);
     setMsg("");
     setPreview(null);
@@ -148,45 +156,112 @@ function SmartAllocationPanel(props) {
       r.build_part?.label ? link(r.build_part.url, r.build_part.label) : null
     );
 
-  const rerunWith = (next) => {
-    setOverrides(next);
-    setMsg("");
-    setPreview(null);
-    setSelected({});
-    setApproved({});
+  const stageOverride = (key, picks) => {
+    setStaged((current) => ({ ...current, [key]: picks }));
+    setEditing(null);
+    setPendingConfirm(false);
+  };
+
+  const restoreStock = (r) => stageOverride(r.override_key, null);
+
+  const refreshStaged = async (saveGroup = false) => {
+    if (!hasStaged || busy) return;
+    const nextOverrides = { ...overrides };
+    for (const key of stagedKeys) {
+      if (staged[key]) nextOverrides[key] = staged[key];
+      else delete nextOverrides[key];
+    }
+
     setBusy(true);
-    fetch(previewUrl, {
-      method: "POST",
-      credentials: "same-origin",
-      headers: { "Content-Type": "application/json", "X-CSRFToken": csrf() },
-      body: JSON.stringify({ overrides: next }),
-    })
-      .then(async (r) => { const d = await r.json(); if (!r.ok) throw new Error(d.error || "Preview failed"); return d; })
-      .then((d) => {
-        setPreview(d);
-        setSelected({});
-        setApproved({});
-        setCommitResult(null);
-      })
-      .catch((err) => setMsg(String(err)))
-      .finally(() => setBusy(false));
+    setMsg("");
+    setPendingConfirm(false);
+    try {
+      if (saveGroup) await saveCurrentGroup();
+      const response = await fetch(previewUrl, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json", "X-CSRFToken": csrf() },
+        body: JSON.stringify({ overrides: nextOverrides }),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || "Preview failed");
+
+      const previousRows = selectedPreviewRows(Object.keys(selected));
+      const nextRows = selectedPreviewRows(null, result);
+      const nextSelected = {};
+      const nextApproved = {};
+      for (const [key, entry] of Object.entries(nextRows)) {
+        if (Object.hasOwn(staged, key)) continue;
+        if (JSON.stringify(entry) !== JSON.stringify(previousRows[key])) continue;
+        if (selected[key]) nextSelected[key] = true;
+        if (selected[key] && approved[key]) nextApproved[key] = true;
+      }
+
+      let unresolved = 0;
+      for (const key of stagedKeys) {
+        const picks = staged[key];
+        if (!picks) continue;
+        const row = nextRows[key]?.row;
+        const planned = row?.stock_id
+          ? [{ stock_id: row.stock_id, qty: row.allocate_qty }]
+          : row?.stock_items || [];
+        const matches = row?.manual_override && planned.length === picks.length &&
+          picks.every((pick) => planned.some((item) =>
+            Number(item.stock_id) === pick.stock_id &&
+            Math.abs(Number(item.qty) - pick.quantity) <= 0.000001
+          ));
+        if (matches) nextSelected[key] = true;
+        else unresolved += 1;
+      }
+
+      setOverrides(nextOverrides);
+      setStaged({});
+      setEditing(null);
+      setPreviewRevision((revision) => revision + 1);
+      setPreview(result);
+      setSelected(nextSelected);
+      setApproved(nextApproved);
+      setCommitResult(null);
+      setMsg(unresolved
+        ? `${unresolved} manual selection(s) could not be applied. Review the affected lines before committing.`
+        : "Manual changes applied. Review the updated plan and approve any selected warnings.");
+    } catch (err) {
+      setMsg(String(err));
+    } finally {
+      setBusy(false);
+    }
   };
 
-  const chooseStock = (r, stockId) => {
-    const next = { ...overrides, [r.override_key]: [{ stock_id: Number(stockId), quantity: Number(r.allocate_qty || r.bom_qty || r.required) }] };
-    setEditing(null);
-    rerunWith(next);
+  const openSplitEditor = (r) => {
+    const key = r.override_key;
+    const picks = Object.hasOwn(staged, key) ? staged[key] : overrides[key];
+    const draft = Object.fromEntries((picks || []).map((pick) =>
+      [pick.stock_id, String(pick.quantity)]
+    ));
+    setSplitDraft({ [key]: draft });
+    setEditing(key);
+    setPendingConfirm(false);
   };
 
-  const restoreStock = (r) => {
-    const next = { ...overrides };
-    delete next[r.override_key];
-    setEditing(null);
-    rerunWith(next);
+  const stagedStatus = (r) => {
+    if (!Object.hasOwn(staged, r.override_key)) return null;
+    const picks = staged[r.override_key];
+    return e("div", { key: "staged", style: { marginTop: "6px" } },
+      picks ? `Staged: ${picks.map((pick) => `#${pick.stock_id} × ${pick.quantity}`).join(", ")}`
+        : "Recommendation restore staged",
+      " ",
+      e("button", { disabled: busy, onClick: () => {
+        setStaged((current) => {
+          const next = { ...current };
+          delete next[r.override_key];
+          return next;
+        });
+      } }, "Undo")
+    );
   };
 
   const splitEditor = (r) => {
-    if (editing !== `split:${r.override_key}`) return null;
+    if (editing !== r.override_key) return null;
     const draft = splitDraft[r.override_key] || {};
     const total = Object.values(draft).reduce((a, b) => a + (Number(b) || 0), 0);
     const required = Number(r.allocate_qty || r.bom_qty || r.required || 0);
@@ -219,36 +294,15 @@ function SmartAllocationPanel(props) {
       invalid.length ? e("p", {role:"alert",style:{color:"#b42318"}}, "Correct invalid StockItem quantities before applying.") : null,
       e("button", { disabled: busy || invalid.length>0 || Math.abs(total-required)>0.000001 || !Object.entries(draft).some(([,q])=>Number(q)>0),
         onClick: () => {
-          const rows=Object.entries(draft).filter(([,q])=>Number(q)>0).map(([sid,q])=>({stock_id:Number(sid),quantity:Number(q)}));
-          setEditing(null); rerunWith({...overrides,[r.override_key]:rows});
+          const picks = Object.entries(draft)
+            .filter(([, quantity]) => Number(quantity) > 0)
+            .map(([stockId, quantity]) => ({ stock_id: Number(stockId), quantity: Number(quantity) }));
+          stageOverride(r.override_key, picks);
         }
-      }, "Apply Manual Allocation"),
+      }, "Stage Manual Allocation"),
       e("button", { disabled: busy, style: {marginLeft:"8px"}, onClick:()=>setEditing(null) }, "Cancel")
     );
   };
-
-  const stockEditor = (r) => editing === r.override_key
-    ? e("div", { style: { marginTop: "8px", padding: "8px", border: "1px solid #ccc" } },
-        e("strong", null, `Select StockItem for ${r.part}`),
-        ...(r.stock_options || []).map((x) =>
-          e("div", { key: `${r.override_key}-${x.stock_id}`, style: { marginTop: "6px" } },
-            e("button", { disabled: busy || !x.selectable, onClick: () => chooseStock(r, x.stock_id) },
-              x.stock_id === r.stock_id ? "Selected" : "Use"),
-            " ",
-            `Stock #${x.stock_id}${x.batch_id ? ` • Batch: ${x.batch_id}` : ""} • ${x.location} • Qty ${x.quantity}`,
-            x.recommended ? " • Recommended" : "",
-            x.warnings?.length ? ` • ⚠ ${x.warnings.join("; ")}` : "",
-            !x.selectable ? " • Not currently allocatable" : ""
-          )
-        ),
-        e("div", { style: { marginTop: "8px" } },
-          e("button", { onClick: () => setEditing(null), disabled: busy }, "Close"),
-          overrides[r.override_key]
-            ? e("button", { onClick: () => restoreStock(r), disabled: busy, style: { marginLeft: "6px" } }, "Restore Recommendation")
-            : null
-        )
-      )
-    : null;
 
   const setSectionSelected = (rows, value) => {
     const next = { ...selected };
@@ -269,6 +323,7 @@ function SmartAllocationPanel(props) {
   const selectedKeys = () => Object.keys(selected).filter((k) => selected[k]);
 
   const requestCommit = () => {
+    if (hasStaged || editing) return;
     if (!selectedKeys().length) {
       setMsg("Select at least one allocation to commit.");
       return;
@@ -284,13 +339,13 @@ function SmartAllocationPanel(props) {
     setPendingConfirm(true);
   };
 
-  const selectedPreviewRows = (keys) => {
-    const wanted = new Set(keys);
+  const selectedPreviewRows = (keys, plan = preview) => {
+    const wanted = keys ? new Set(keys) : null;
     const rows = {};
-    if (!preview) return rows;
+    if (!plan) return rows;
     ["easy", "variant", "spillage", "location", "multi"].forEach((sectionName) => {
-      (preview[sectionName] || []).forEach((row) => {
-        if (row.commit_key && wanted.has(row.commit_key)) {
+      (plan[sectionName] || []).forEach((row) => {
+        if (row.commit_key && (!wanted || wanted.has(row.commit_key))) {
           rows[row.commit_key] = { section: sectionName, row };
         }
       });
@@ -299,6 +354,7 @@ function SmartAllocationPanel(props) {
   };
 
   const commitKeys = (keys) => {
+    if (hasStaged || editing) return;
     const warningRows = selectedPreviewRows(keys);
     if (Object.entries(warningRows).some(([key, value]) => value.section !== "easy" && !approved[key])) {
       setMsg("Approval is required before committing this warning allocation.");
@@ -325,6 +381,9 @@ function SmartAllocationPanel(props) {
         const nextOverrides = { ...overrides };
         keys.forEach((key) => delete nextOverrides[key]);
         setOverrides(nextOverrides);
+        setPreview(null);
+        setSelected({});
+        setApproved({});
         return fetch(previewUrl, {
           method: "POST", credentials: "same-origin",
           headers: { "Content-Type": "application/json", "X-CSRFToken": csrf() },
@@ -398,18 +457,12 @@ function SmartAllocationPanel(props) {
           ...rows.map((r, i) => {
             const actions = [];
             if (r.stock_options) {
-              actions.push(e("button", { key: "change", onClick: () => setEditing(editing === r.override_key ? null : r.override_key), disabled: busy }, editing === r.override_key ? "Hide Stock Choices" : "Change Stock"));
-              actions.push(e("button", { key: "split", disabled: busy, style: { marginLeft: "6px" }, onClick: () => {
-                const existing = overrides[r.override_key] || [];
-                const draft = {}; existing.forEach(x => { draft[x.stock_id] = String(x.quantity); });
-                setSplitDraft(prev => ({ ...prev, [r.override_key]: draft }));
-                setEditing(`split:${r.override_key}`);
-              } }, "Manual Allocation"));
-              if (r.manual_override) actions.push(e("button", { key: "restore", disabled: busy, onClick: () => restoreStock(r), style: { marginLeft: "6px" } }, "Restore"));
+              actions.push(e("button", { key: "split", disabled: busy, onClick: () => openSplitEditor(r) }, "Manual Allocation"));
+              if (overrides[r.override_key]) actions.push(e("button", { key: "restore", disabled: busy, onClick: () => restoreStock(r), style: { marginLeft: "6px" } }, "Restore Recommendation"));
             }
             if (r.commit_key) {
               actions.push(e("button", {
-                key: "commit-line", disabled: busy || (kind === "warning" && !approved[r.commit_key]),
+                key: "commit-line", disabled: busy || hasStaged || !!editing || (kind === "warning" && !approved[r.commit_key]),
                 style: { marginLeft: "6px", fontWeight: 600 },
                 onClick: () => commitKeys([r.commit_key])
               }, kind === "warning" ? "Approve & Allocate Line" : "Allocate Line"));
@@ -430,16 +483,17 @@ function SmartAllocationPanel(props) {
                 e("td", { style: { ...cellStyle, whiteSpace: "nowrap", textAlign: "right" } }, r.allocate_qty ?? "—"),
                 e("td", { style: { ...cellStyle, whiteSpace: "nowrap", textAlign: "right" } }, r.spillage ?? 0),
                 e("td", { style: { ...cellStyle, whiteSpace: "nowrap", textAlign: "right" } }, r.projected_before != null ? `${r.projected_before} → ${r.projected_after}` : "—"),
-                e("td", { style: { ...cellStyle, minWidth: "170px" } }, ...actions,
+                e("td", { style: { ...cellStyle, minWidth: "170px" } }, ...actions, stagedStatus(r),
                   kind === "warning" && r.commit_key ? e("label", { style: { display: "block", marginTop: "6px", whiteSpace: "nowrap" } },
                     e("input", { type: "checkbox", checked: !!approved[r.commit_key], onChange: ev => setApproved({ ...approved, [r.commit_key]: ev.target.checked }), disabled: busy || !selected[r.commit_key] }),
                     sectionKey === "variant" ? " Approve variant" : " Approve exception") : null)
               ),
-              (r.stock_options && (editing === r.override_key || editing === `split:${r.override_key}`))
-                ? e("tr", null, e("td", { colSpan: 11, style: { ...cellStyle, background: "rgba(127,127,127,0.06)" } }, stockEditor(r), splitEditor(r))) : null,
               r.stock_items ? e("tr", null, e("td", { colSpan: 11, style: cellStyle },
                 e("strong", null, "Allocation plan: "), r.stock_items.map((x) => `Stock #${x.stock_id}${x.batch_id ? ` [${x.batch_id}]` : ""} • ${x.location || "Unknown"} • Allocate ${x.qty} • Available before ${x.projected_before ?? "—"} • Remaining after ${x.projected_after ?? "—"} • Spillage reserve ${x.spillage_reserved ?? 0}`).join(" | "))) : null,
-              r.message ? e("tr", null, e("td", { colSpan: 11, style: { ...cellStyle, background: "rgba(127,127,127,0.035)" } }, r.message)) : null
+              r.message ? e("tr", null, e("td", { colSpan: 11, style: { ...cellStyle, background: "rgba(127,127,127,0.035)" } }, r.message)) : null,
+              editing === r.override_key
+                ? e("tr", { key: "editor", "data-manual-editor": "1" }, e("td", { colSpan: 12, style: cellStyle }, splitEditor(r)))
+                : null
             );
           })
         )
@@ -457,12 +511,9 @@ function SmartAllocationPanel(props) {
               e("div", null, e("strong", null, "Component: "), componentCell(r)),
               e("div", null, e("strong", null, "Required Qty: "), r.required ?? "—"),
               e("div", null, e("strong", null, "Packaging: "), r.packaging || "—"),
-              r.stock_options?.length ? e("button", { disabled: busy, onClick: () => {
-                const existing = overrides[r.override_key] || [];
-                const draft = {}; existing.forEach(x => { draft[x.stock_id] = String(x.quantity); });
-                setSplitDraft(prev => ({ ...prev, [r.override_key]: draft }));
-                setEditing(`split:${r.override_key}`);
-              } }, "Manually Allocate") : null
+              r.stock_options?.length ? e("button", { disabled: busy, onClick: () => openSplitEditor(r) }, "Manually Allocate") : null,
+              overrides[r.override_key] ? e("button", { disabled: busy, onClick: () => restoreStock(r) }, "Restore Recommendation") : null,
+              stagedStatus(r)
             ),
             r.message ? e("div", { style: { marginTop: "5px" } }, e("strong", null, "Status: "), r.message) : null
           ),
@@ -484,7 +535,7 @@ function SmartAllocationPanel(props) {
               ))
             )
           ),
-          editing === `split:${r.override_key}` ? splitEditor(r) : null
+          splitEditor(r)
         );
       })
     );
@@ -655,12 +706,12 @@ function SmartAllocationPanel(props) {
             { style: { marginTop: "10px", display: "flex", gap: "8px" } },
             e(
               "button",
-              { onClick: save, disabled: busy || order.length === 0 },
+              { onClick: save, disabled: busy || hasStaged || !!editing || order.length === 0 },
               "Save Group + Sequence"
             ),
             e(
               "button",
-              { onClick: analyze, disabled: busy },
+              { onClick: analyze, disabled: busy || !!editing },
               busy ? "Working…" : "Analyze / Preview"
             )
           )
@@ -682,7 +733,7 @@ function SmartAllocationPanel(props) {
     preview
       ? e(
           "div",
-          null,
+          { key: previewRevision },
           e(
             "div",
             { style: box },
@@ -715,17 +766,21 @@ function SmartAllocationPanel(props) {
             "div",
             { style: box },
             e("strong", null, "Commit Selected Allocations"),
+            e("div", { style: { margin: "8px 0" } },
+              e("button", { onClick: () => refreshStaged(), disabled: busy || !hasStaged || !!editing },
+                `Apply Staged Changes (${stagedKeys.length})`)
+            ),
             msg ? e("div", {role:"alert", style:{border:"2px solid #b42318", padding:"10px", margin:"10px 0", fontWeight:600}}, msg) : null,
             e(
               "p",
               null,
-              "Only checked allocations will be written. Warning allocations must also have their exception approved. Spillage remains planning-only; actual InvenTree allocation is the BOM quantity shown."
+              "Stage your manual decisions, then apply them together to update the preview. Approve selected warnings and use Commit Selected Allocations to write the batch."
             ),
             e(
               "button",
               {
                 onClick: requestCommit,
-                disabled: busy || !commitUrl || !Object.keys(selected).some((k) => selected[k]),
+                disabled: busy || hasStaged || !!editing || !commitUrl || !selectedKeys().length,
               },
               busy ? "Committing…" : "Commit Selected Allocations"
             )

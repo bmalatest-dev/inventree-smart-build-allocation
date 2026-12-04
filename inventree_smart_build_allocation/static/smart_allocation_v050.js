@@ -157,7 +157,7 @@ function clarifyCommitArea(root) {
     const box = strong.parentElement;
     if (!box || box.dataset.v050Commit === "1") continue;
     const p = box.querySelector("p");
-    if (p) p.textContent = "Use Allocate Line (or Approve & Allocate Line) in a row to complete that line immediately. Use the checkboxes and Commit Selected Allocations below only when you want to commit several lines together. Warning allocations require approval.";
+    if (p) p.textContent = "Stage your manual decisions, then apply them together to update the preview. Approve selected warnings and use Commit Selected Allocations to write the batch.";
     box.dataset.v050Commit = "1";
   }
 }
