@@ -19,7 +19,7 @@ class SmartBuildAllocationPlugin(SmartBuildAllocationPluginBase):
     same notice into the recommended StockItem's Manual Allocation warnings.
     """
 
-    VERSION = "0.2.56"
+    VERSION = "0.2.57"
 
     def _preview(self, build_id, overrides=None):
         result = super()._preview(build_id, overrides=overrides)

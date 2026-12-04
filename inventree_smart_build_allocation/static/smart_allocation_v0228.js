@@ -328,11 +328,13 @@ function SmartAllocationPanel(props) {
       setMsg("Select at least one allocation to commit.");
       return;
     }
-    const rows = selectedPreviewRows(selectedKeys());
-    const unapproved = Object.entries(rows).filter(([key, value]) => value.section !== "easy" && !approved[key]);
-    if (unapproved.length) {
+    const warnings = pendingWarnings();
+    if (warnings.length) {
       setPendingConfirm(false);
-      setMsg(`Approve all selected warning allocations before confirmation (${unapproved.length} unapproved).`);
+      setCollapsed((current) => ({
+        ...current,
+        ...Object.fromEntries(warnings.map(({ section }) => [section, false])),
+      }));
       return;
     }
     setMsg("");
@@ -351,6 +353,16 @@ function SmartAllocationPanel(props) {
       });
     });
     return rows;
+  };
+
+  const pendingWarnings = () => Object.values(selectedPreviewRows(selectedKeys()))
+    .filter(({ section, row }) => section !== "easy" && !approved[row.commit_key]);
+
+  const warningLabels = {
+    variant: "Variant stock",
+    spillage: "Spillage warning",
+    location: "Location warning",
+    multi: "Multiple StockItems",
   };
 
   const commitKeys = (keys) => {
@@ -559,6 +571,8 @@ function SmartAllocationPanel(props) {
     );
   };
 
+  const warningReview = pendingWarnings();
+
   return e(
     "div",
     { style: { padding: "12px" } },
@@ -766,6 +780,25 @@ function SmartAllocationPanel(props) {
             "div",
             { style: box },
             e("strong", null, "Commit Selected Allocations"),
+            warningReview.length ? e("div", { style: { margin: "8px 0" } },
+              e("strong", null, `Selected allocations awaiting approval (${warningReview.length})`),
+              e("ul", null, ...warningReview.map(({ section, row }) =>
+                e("li", { key: row.commit_key },
+                  e("label", null,
+                    e("input", {
+                      type: "checkbox",
+                      disabled: busy || hasStaged || !!editing,
+                      checked: false,
+                      onChange: () => setApproved((current) => ({ ...current, [row.commit_key]: true })),
+                    }),
+                    ` Approve ${row.build} / ${row.part} — ${warningLabels[section]}`
+                  ),
+                  row.message ? e("div", null, row.message) : null,
+                  row.stock_items?.length ? e("div", null, row.stock_items.map((item) =>
+                    `Stock #${item.stock_id} × ${item.qty}`).join(", ")) : null
+                )
+              ))
+            ) : null,
             e("div", { style: { margin: "8px 0" } },
               e("button", { onClick: () => refreshStaged(), disabled: busy || !hasStaged || !!editing },
                 `Apply Staged Changes (${stagedKeys.length})`)
